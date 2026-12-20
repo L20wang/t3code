@@ -1241,7 +1241,14 @@ export const make = Effect.gen(function* () {
     },
     persistLock,
   });
-  const ensureScanCacheLoaded = idleScanCache.ensureLoaded;
+  let lastLoadFailed = false;
+  const ensureScanCacheLoaded = idleScanCache.ensureLoaded.pipe(
+    Effect.onExit((exit) =>
+      Effect.sync(() => {
+        lastLoadFailed = Exit.isFailure(exit);
+      }),
+    ),
+  );
 
   // The saved cache supersedes older versions. Temp folders an aborted write left behind are
   // removed once idle for an hour, so a write in progress from another server survives.
@@ -1991,10 +1998,12 @@ export const make = Effect.gen(function* () {
             return source;
           });
           if (markedRefreshing) {
-            yield* Effect.all([ensureScanCacheLoaded, loadSavedRates], { concurrency: 2 }).pipe(
-              Effect.ignore,
-              Effect.forkIn(serviceScope),
-            );
+            // A failed speculative load can outlive the provisional reply and make the next
+            // exact read join a stale failure. Let that read retry from disk itself.
+            yield* Effect.all(
+              [lastLoadFailed ? Effect.void : ensureScanCacheLoaded, loadSavedRates],
+              { concurrency: 2 },
+            ).pipe(Effect.ignore, Effect.forkIn(serviceScope));
             const finishedAtMs = yield* Clock.currentTimeMillis;
             // readAt stays the scan time: clients let the newest read win when two servers share a directory.
             return {
