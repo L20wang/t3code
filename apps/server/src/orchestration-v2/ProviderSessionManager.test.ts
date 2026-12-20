@@ -1814,6 +1814,103 @@ it.effect.each(["completed", "stalled"] as const)(
     }),
 );
 
+it.effect.each(["workflow", "interactive", "background"] as const)(
+  "expedites a failed workflow only after its result is durable and nothing is running (%s)",
+  (kind) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("quota-workflow");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const created = yield* makeThreadCreatedEvent({ idAllocator, threadId, now });
+        const origin = {
+          environmentId: EnvironmentId.make("environment:test"),
+          runId: "run",
+          workflow: "batch",
+          step: "read",
+        };
+        yield* eventSink.write({
+          events: [
+            kind === "interactive"
+              ? created
+              : { ...created, payload: { ...created.payload, workflowRun: origin } },
+            {
+              type: "run.created",
+              threadId,
+              occurredAt: now,
+              id: yield* idAllocator.allocate.event({ threadId }),
+              payload: {
+                id: idAllocator.derive.run({ threadId, ordinal: 1 }),
+                threadId,
+                ordinal: 1,
+                providerInstanceId: modelSelection.instanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "failed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const subscription = yield* runtime.subscribeEvents!();
+        const terminal = yield* subscription.events.pipe(
+          Stream.filter((e) => e.type === "turn.terminal"),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+        yield* Queue.offer(queue, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: makeProviderThread({ idAllocator, threadId, providerSessionId, now })
+            .id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "quota",
+          }),
+          runOrdinal: 1,
+          status: "failed",
+          failureItemOrdinal: 1,
+          failure: { class: "usage_limit", message: "limit", retryable: false, code: null },
+          threadDisposition: "reusable",
+        });
+        yield* Fiber.join(terminal);
+        yield* TestClock.adjust("11 seconds");
+        assert.equal(yield* manager.isLive(providerSessionId), kind !== "workflow");
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            capabilities: ExclusiveCapabilities,
+            runtimeIdleTimeoutMs: 30 * 60_000,
+            hasPendingBackgroundWork: Effect.succeed(kind === "background"),
+          }),
+        ),
+        Effect.scoped,
+      );
+    }),
+);
+
 it.effect("trims only the oldest idle exclusive session before the normal timeout", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

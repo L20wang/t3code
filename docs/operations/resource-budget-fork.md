@@ -14,6 +14,8 @@ The default build retires idle database workers, evicts saved usage data from me
 
 With OTLP metrics already enabled, inspect `t3_process_layer_count`, `t3_process_layer_resident_bytes` and `t3_process_layer_cpu_percent`. Each process is counted once per measurement. The provider group series covers the same processes from a different perspective. Do not add the two series. One CPU core is 100 percent. The MCP role identifies executables with an MCP name and their descendants. Generic Node or Python hosts without a named MCP ancestor remain provider children. The counts do not include command arguments or thread IDs.
 
+After a quota failure or a non-retryable error, the server checks an idle exclusive workflow session after ten seconds. Early release requires a matching persisted failed run, no retry, no continuing child turns, no pending requests or background work, and no viewer. An interactive thread keeps its ordinary deadline.
+
 ## Windows Antigravity profiles
 
 These environment variables are opt-in. Set them for a dedicated provider instance or for the isolated server process before launch. Clear them and start a fresh session to undo. The selector affects the CLI's copied global configuration only. It leaves custom profile files, plugins, and tools supplied by the T3 server alone. It is an optimization, not an access control.

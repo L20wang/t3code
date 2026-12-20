@@ -769,11 +769,43 @@ export const layerWithOptions = (
         });
         return true;
       });
+      const failedWorkflowIsDone = Effect.fnUntraced(function* (
+        runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
+        ordinal: number,
+      ) {
+        const entry = (yield* Ref.get(sessions)).get(sessionKey(runtime.providerSessionId));
+        if (
+          entry?.runtime !== runtime ||
+          entry.supportsMultipleProviderThreads ||
+          entry.busyTurns.size !== 0 ||
+          entry.attachedThreadIds.size !== 1 ||
+          isViewed(entry)
+        )
+          return false;
+        const [threadId] = entry.attachedThreadIds;
+        if (threadId === undefined) return false;
+        const records = yield* projectionStore
+          .getThreadRecords(threadId, ["runs", "runtimeRequests", "providerThreads"], {
+            latestRunLimit: 1,
+            runtimeRequestStatuses: ["pending"],
+          })
+          .pipe(Effect.option);
+        if (Option.isNone(records)) return false;
+        const { thread, runs, runtimeRequests, providerThreads } = records.value;
+        return (
+          thread.workflowRun !== undefined &&
+          runs[0]?.ordinal === ordinal &&
+          runs[0].status === "failed" &&
+          runtimeRequests.length === 0 &&
+          !providerThreads.some((child) => (child.pendingBackgroundTasks?.length ?? 0) > 0)
+        );
+      });
       const checkWhenIdle = Effect.fnUntraced(function* (
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
         check: Effect.Effect<void | "retry">,
         providerThreadId?: ProviderThreadId,
         requestIdleRelease?: Deferred.Deferred<void>,
+        failedOrdinal?: number,
       ) {
         const override = options.idleTimeoutMs ?? runtime.idleTimeoutMs;
         const canResume =
@@ -785,20 +817,28 @@ export const layerWithOptions = (
         );
         const startedAt =
           override === undefined && canResume ? yield* Clock.currentTimeMillis : undefined;
+        let checkFailure = failedOrdinal !== undefined && timeout > 20_000;
         const wait = Effect.gen(function* () {
-          // Only the session timer may trim a resumable, exclusive process. A driver override
-          // (e.g. Antigravity's restart notice workaround) always wins.
+          // Give the event sink time to persist the terminal. An unconfirmed failure,
+          // a retry or a newer run keeps the driver's ordinary deadline.
+          const grace = checkFailure ? 10_000 : 0;
+          checkFailure = false;
+          if (failedOrdinal !== undefined && grace > 0) {
+            yield* Effect.sleep(Duration.millis(grace));
+            if (yield* failedWorkflowIsDone(runtime, failedOrdinal)) return true;
+          }
+          // The warm-session budget never shortens a driver-specific timeout.
           if (
             startedAt !== undefined &&
             providerThreadId === undefined &&
             !runtime.providerSession.capabilities.sessions.supportsMultipleProviderThreadsPerSession
           ) {
             const halfway = Math.floor(timeout / 2);
-            yield* Effect.sleep(Duration.millis(halfway));
+            yield* Effect.sleep(Duration.millis(halfway - grace));
             if (yield* overIdleBudget(runtime)) return true;
             yield* Effect.sleep(Duration.millis(timeout - halfway));
           } else {
-            yield* Effect.sleep(Duration.millis(timeout));
+            yield* Effect.sleep(Duration.millis(timeout - grace));
           }
           while (true) {
             const entry = (yield* Ref.get(sessions)).get(sessionKey(runtime.providerSessionId));
@@ -2180,7 +2220,7 @@ export const layerWithOptions = (
       // frequent, so keep this untraced.
       const scheduleIdleReleaseInternal = Effect.fnUntraced(function* (
         providerSessionId: ProviderSessionId,
-        options?: { readonly providerActivity?: boolean },
+        options?: { readonly providerActivity?: boolean; readonly failedOrdinal?: number },
       ) {
         const key = sessionKey(providerSessionId);
         const current = yield* Ref.get(sessions);
@@ -2213,6 +2253,7 @@ export const layerWithOptions = (
             releaseIfStillIdle({ providerSessionId, idleFiber }),
             undefined,
             entry.requestIdleRelease,
+            options?.failedOrdinal,
           );
         }).pipe(Effect.forkIn(layerScope, { startImmediately: true }));
       });
@@ -2465,6 +2506,7 @@ export const layerWithOptions = (
         providerThreadId: ProviderThreadId,
         runOrdinal: number,
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
+        terminalFailure = false,
       ) =>
         withActivityError(
           providerSessionId,
@@ -2485,7 +2527,10 @@ export const layerWithOptions = (
               return [true, updated] as const;
             });
             if (!matched) return;
-            yield* scheduleIdleReleaseInternal(providerSessionId);
+            yield* scheduleIdleReleaseInternal(
+              providerSessionId,
+              terminalFailure ? { failedOrdinal: runOrdinal } : undefined,
+            );
             yield* scheduleThreadUnload(providerSessionId, providerThreadId);
           }),
         );
@@ -3639,6 +3684,12 @@ export const layerWithOptions = (
                         event.providerThreadId,
                         event.runOrdinal,
                         entry.runtime,
+                        event.status === "failed" &&
+                          !event.retry &&
+                          !event.childTurnsContinue &&
+                          !event.retainedRuntimeRequestIds?.length &&
+                          (event.failure.retryable === false ||
+                            event.failure.class === "usage_limit"),
                       )
                     : metadataOnly
                       ? Effect.void
