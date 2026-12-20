@@ -553,12 +553,65 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
   }
 });
 
+const profileMcpJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+const decodeProfileMcp = Schema.decodeUnknownOption(profileMcpJson);
+const decodeServers = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.Unknown));
+const encodeProfileMcp = Schema.encodeSync(profileMcpJson);
+
+function selectProfileServers(source: string, env: NodeJS.ProcessEnv, path: Path.Path) {
+  const names = env.T3_AGY_PROFILE_MCP;
+  const launcher = env.T3_AGY_MCP_LAUNCHER;
+  const catalogs =
+    env.T3_AGY_MCP_CATALOGS === undefined
+      ? undefined
+      : Option.getOrUndefined(decodeRuleCopies(env.T3_AGY_MCP_CATALOGS));
+  if (names === undefined && (!launcher || !catalogs)) return source;
+  const config = decodeProfileMcp(source);
+  if (Option.isNone(config)) return source;
+  const servers = decodeServers(config.value.mcpServers);
+  if (Option.isNone(servers)) return source;
+  const keep =
+    names === undefined
+      ? undefined
+      : new Set(
+          names
+            .split(",")
+            .map((name) => name.trim())
+            .filter(Boolean),
+        );
+  const selected = Object.entries(servers.value)
+    .filter(([name]) => keep === undefined || keep.has(name))
+    .map(([name, value]) => {
+      const catalog = catalogs?.[name];
+      if (
+        !launcher ||
+        !path.isAbsolute(launcher) ||
+        typeof catalog !== "string" ||
+        !path.isAbsolute(catalog)
+      )
+        return [name, value];
+      const server = Option.getOrUndefined(decodeServers(value));
+      const args = server?.args ?? [];
+      if (
+        !server ||
+        server.disabled === true ||
+        typeof server.command !== "string" ||
+        !Array.isArray(args) ||
+        !args.every((arg) => typeof arg === "string")
+      )
+        return [name, value];
+      return [name, { ...server, command: launcher, args: [catalog, server.command, ...args] }];
+    });
+  return encodeProfileMcp({ ...config.value, mcpServers: Object.fromEntries(selected) });
+}
+
 /** Copies refresh each launch; the recorded copy keeps edited files untouched, and clears the retired skills.json record once handled. */
 const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles")(
   function* (input: {
     readonly profileDirectory: string;
     readonly userHome: string;
     readonly clearLegacySkillsCopy: boolean;
+    readonly baseEnv: NodeJS.ProcessEnv;
   }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -595,8 +648,13 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
           return;
         }
         yield* fs.makeDirectory(parentDir, { recursive: true });
-        yield* fs.writeFileString(link, source);
-        copies[key] = source;
+        const content =
+          key === "config/mcp_config.json"
+            ? selectProfileServers(source, input.baseEnv, path)
+            : source;
+        if (current !== content)
+          yield* writeFileStringAtomically({ filePath: link, contents: content });
+        copies[key] = content;
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Antigravity user configuration is not copied into the profile.", {
@@ -755,10 +813,24 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
       profileDirectory: geminiHome,
       userHome,
       clearLegacySkillsCopy: skillsSync !== "failed",
+      baseEnv: input.baseEnv ?? process.env,
     });
   }
   return profile;
 });
+
+function withComputeBudget(env: NodeJS.ProcessEnv) {
+  const limit = env.T3_AGY_COMPUTE_THREADS;
+  if (!limit || !/^[1-9]\d{0,2}$/.test(limit)) return env;
+  return {
+    OMP_NUM_THREADS: limit,
+    OPENBLAS_NUM_THREADS: limit,
+    MKL_NUM_THREADS: limit,
+    NUMEXPR_NUM_THREADS: limit,
+    RAYON_NUM_THREADS: limit,
+    ...env,
+  };
+}
 
 export function buildAntigravityAcpSpawnInput(input: {
   readonly installation: { readonly executablePath: string };
@@ -780,10 +852,12 @@ export function buildAntigravityAcpSpawnInput(input: {
       ...(input.logFile === undefined ? [] : ["--log-file", input.logFile]),
     ],
     cwd: input.cwd,
-    env: antigravityEnvironment(
-      input.profile,
-      input.baseEnv ?? process.env,
-      input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
+    env: withComputeBudget(
+      antigravityEnvironment(
+        input.profile,
+        input.baseEnv ?? process.env,
+        input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
+      ),
     ),
     extendEnv: false,
   };

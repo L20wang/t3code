@@ -82,6 +82,13 @@ describe("Antigravity process environment", () => {
     });
 
     expect(baseEnv).toEqual(original);
+    const budgeted = buildAntigravityAcpSpawnInput({
+      installation: { executablePath: "/usr/bin/agy" },
+      profile,
+      cwd: "/project",
+      baseEnv: { ...baseEnv, T3_AGY_COMPUTE_THREADS: "3", MKL_NUM_THREADS: "1" },
+    });
+    expect(budgeted.env).toMatchObject({ OMP_NUM_THREADS: "3", MKL_NUM_THREADS: "1" });
     expect(spawn).toEqual({
       command: "/usr/bin/agy",
       args: ["acp", "--gemini-dir", profile.geminiHome, "--app-data-dir", "antigravity-acp"],
@@ -589,13 +596,23 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
           "global custom rule",
         );
 
-        yield* prepareAntigravityProfile({ profileDirectory, userHome });
-        expect(yield* fs.readLink(path.join(profileDirectory, "AGENTS.md"))).toBe(
-          path.join(userGemini, "AGENTS.md"),
-        );
-        expect(yield* fs.readLink(path.join(profileDirectory, "GEMINI.md"))).toBe(
-          path.join(userGemini, "GEMINI.md"),
-        );
+        const prepareLinks = prepareAntigravityProfile({ profileDirectory, userHome });
+        yield* prepareLinks;
+        if (HostProcess.Platform.defaultValue() === "win32") {
+          expect(yield* fs.readFileString(path.join(profileDirectory, "AGENTS.md"))).toBe(
+            "global agents rule",
+          );
+          expect(yield* fs.readFileString(path.join(profileDirectory, "GEMINI.md"))).toBe(
+            "global gemini rule",
+          );
+        } else {
+          expect(yield* fs.readLink(path.join(profileDirectory, "AGENTS.md"))).toBe(
+            path.join(userGemini, "AGENTS.md"),
+          );
+          expect(yield* fs.readLink(path.join(profileDirectory, "GEMINI.md"))).toBe(
+            path.join(userGemini, "GEMINI.md"),
+          );
+        }
         expect(yield* fs.readLink(path.join(profileDirectory, "config", "rules"))).toBe(
           path.join(userGemini, "config", "rules"),
         );
@@ -604,7 +621,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         yield* fs.remove(path.join(userGemini, "config", "rules"), { recursive: true });
         yield* fs.remove(path.join(profileDirectory, "GEMINI.md"));
         yield* fs.writeFileString(path.join(profileDirectory, "GEMINI.md"), "profile's own rule");
-        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        yield* prepareLinks;
         expect(yield* fs.exists(path.join(profileDirectory, "AGENTS.md"))).toBe(false);
         expect(
           yield* fs.readLink(path.join(profileDirectory, "config", "rules")).pipe(
@@ -692,6 +709,44 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
 
         yield* prepare;
         expect(yield* fs.readFileString(profileMcpConfig)).toBe("{}");
+        const globalMcp = path.join(userGemini, "config", "mcp_config.json");
+        const original = JSON.stringify({
+          mcpServers: { heavy: { command: "slow" }, bridge: { command: "bridge" } },
+          extra: true,
+        });
+        yield* fs.writeFileString(globalMcp, original);
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          platform: "win32",
+          baseEnv: { ...process.env, T3_AGY_PROFILE_MCP: "bridge" },
+        });
+        expect(decodeJson(yield* fs.readFileString(profileMcpConfig))).toEqual({
+          mcpServers: { bridge: { command: "bridge" } },
+          extra: true,
+        });
+        expect(yield* fs.readFileString(globalMcp)).toBe(original);
+        const launcher = path.join(temporaryDirectory, "lazy-mcp.exe");
+        const catalog = path.join(temporaryDirectory, "tools.json");
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          platform: "win32",
+          baseEnv: {
+            ...process.env,
+            T3_AGY_MCP_LAUNCHER: launcher,
+            T3_AGY_MCP_CATALOGS: JSON.stringify({ heavy: catalog }),
+          },
+        });
+        expect(decodeJson(yield* fs.readFileString(profileMcpConfig))).toEqual({
+          mcpServers: {
+            heavy: { command: launcher, args: [catalog, "slow"] },
+            bridge: { command: "bridge" },
+          },
+          extra: true,
+        });
+        yield* prepare;
+        expect(yield* fs.readFileString(profileMcpConfig)).toBe(original);
         expect(yield* fs.readFileString(profileAgents)).toBe("global agents rule");
         expect(yield* fs.readFileString(profileGemini)).toBe("global gemini rule");
         expect(
