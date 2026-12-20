@@ -382,6 +382,7 @@ interface LiveSessionEntry {
   readonly superseded: Deferred.Deferred<void> | undefined;
   readonly busyTurns: ReadonlySet<string>;
   readonly idleFiber: Fiber.Fiber<unknown, unknown> | null;
+  readonly idleOrder: number;
   readonly pinnedSinceMs: number | null;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
   readonly idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>;
@@ -572,7 +573,7 @@ export const layerWithOptions = (
           ? Effect.succeed(false)
           : portDiscovery.value
               .hasAgentServerForThreads(threadIds)
-              .pipe(Effect.catchCause(() => Effect.succeed(false)));
+              .pipe(Effect.catchCause(() => Effect.succeed(true)));
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
       // Read live: Codex per turn (its shared session outlives a toggle), Claude per query.
       // Unreadable settings keep it off.
@@ -707,6 +708,7 @@ export const layerWithOptions = (
           }),
       );
       const sessions = yield* Ref.make(new Map<string, LiveSessionEntry>());
+      let nextIdleOrder = 0;
       // Retry per released entry; reusing ids must not lose cleanup for earlier threads.
       const releaseRecordRetries = yield* FiberSet.make();
       const releaseCleanups = yield* FiberSet.make();
@@ -730,6 +732,43 @@ export const layerWithOptions = (
         const loaded = entry.loadedProviderThreadKeyByThread.get(pending.threadId);
         return loaded !== undefined && isLoadKeyFor(loaded, pending.providerThread);
       };
+      const eligibleForBudget = (entry: LiveSessionEntry) =>
+        !entry.supportsMultipleProviderThreads &&
+        entry.idleFiber !== null &&
+        entry.busyTurns.size === 0 &&
+        entry.runtime.idleTimeoutMs === undefined &&
+        (entry.runtime.canResumeAfterRestart ??
+          entry.runtime.providerSession.capabilities.turns.supportsNativeResume === true);
+      const overIdleBudget = Effect.fnUntraced(function* (
+        runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
+      ) {
+        const current = yield* Ref.get(sessions);
+        const entry = current.get(sessionKey(runtime.providerSessionId));
+        if (entry?.runtime !== runtime || !eligibleForBudget(entry) || isViewed(entry))
+          return false;
+        let newer = 0;
+        for (const other of current.values()) {
+          if (other.idleOrder <= entry.idleOrder || !eligibleForBudget(other)) continue;
+          newer += 1;
+          if (newer === 2) break;
+        }
+        if (newer < 2) return false;
+        for (const threadId of entry.attachedThreadIds) {
+          const records = yield* projectionStore
+            .getThreadRecords(threadId, ["runtimeRequests"], {
+              runtimeRequestStatuses: ["pending"],
+            })
+            .pipe(Effect.option);
+          if (Option.isNone(records) || records.value.runtimeRequests.length > 0) return false;
+        }
+        yield* Effect.logDebug("orchestration-v2.driver-session.idle-budget-check", {
+          providerSessionId: runtime.providerSessionId,
+          driver: runtime.driver,
+          liveSessions: current.size,
+          attachedThreads: entry.attachedThreadIds.size,
+        });
+        return true;
+      });
       const checkWhenIdle = Effect.fnUntraced(function* (
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
         check: Effect.Effect<void | "retry">,
@@ -747,7 +786,20 @@ export const layerWithOptions = (
         const startedAt =
           override === undefined && canResume ? yield* Clock.currentTimeMillis : undefined;
         const wait = Effect.gen(function* () {
-          yield* Effect.sleep(Duration.millis(timeout));
+          // Only the session timer may trim a resumable, exclusive process. A driver override
+          // (e.g. Antigravity's restart notice workaround) always wins.
+          if (
+            startedAt !== undefined &&
+            providerThreadId === undefined &&
+            !runtime.providerSession.capabilities.sessions.supportsMultipleProviderThreadsPerSession
+          ) {
+            const halfway = Math.floor(timeout / 2);
+            yield* Effect.sleep(Duration.millis(halfway));
+            if (yield* overIdleBudget(runtime)) return true;
+            yield* Effect.sleep(Duration.millis(timeout - halfway));
+          } else {
+            yield* Effect.sleep(Duration.millis(timeout));
+          }
           while (true) {
             const entry = (yield* Ref.get(sessions)).get(sessionKey(runtime.providerSessionId));
             if (entry?.runtime !== runtime) return false;
@@ -2016,7 +2068,7 @@ export const layerWithOptions = (
             probedRuntime.hasPendingBackgroundWork === undefined
               ? false
               : yield* probedRuntime.hasPendingBackgroundWork.pipe(
-                  Effect.catchCause(() => Effect.succeed(false)),
+                  Effect.catchCause(() => Effect.succeed(true)),
                 );
           const runtimeProcessBound =
             hasPendingRuntimeWork && probedRuntime.backgroundTasksEndWithProcess === true;
@@ -2065,6 +2117,9 @@ export const layerWithOptions = (
               yield* Effect.logInfo("orchestration-v2.driver-session.idle-release-deferred", {
                 providerSessionId: input.providerSessionId,
                 pinnedForMs: now - pinnedSinceMs,
+                driver: probedRuntime.driver,
+                backgroundWork: hasPendingRuntimeWork,
+                attachedThreads: entry.attachedThreadIds.size,
                 ...(hasListeningAgentServer ? { listeningAgentServer: true } : {}),
               });
               return "retry";
@@ -2146,6 +2201,7 @@ export const layerWithOptions = (
             updated.set(key, {
               ...latestEntry,
               idleFiber,
+              idleOrder: ++nextIdleOrder,
               ...(options?.providerActivity === true ? { pinnedSinceMs: null } : {}),
             });
             return [latestEntry.idleFiber, updated] as const;
@@ -3914,6 +3970,7 @@ export const layerWithOptions = (
                 requestEventPermit: yield* Semaphore.make(1),
                 scope: sessionScope,
                 openGeneration: yield* Ref.updateAndGet(openGenerations, (last) => last + 1),
+                idleOrder: 0,
                 requestIdleRelease,
                 superseded,
                 busyTurns: new Set(),

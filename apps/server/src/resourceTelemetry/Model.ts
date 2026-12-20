@@ -23,7 +23,7 @@ const PROVIDER_GROUPS = [
   [/cursor/, "cursor"],
   [/opencode/, "opencode"],
   [/grok/, "grok"],
-  [/antigravity|gemini/, "antigravity"],
+  [/antigravity|gemini|^agy(?:\.exe)?$/, "antigravity"],
 ] as const;
 
 export function providerProcessGroup(name: string, command: string) {

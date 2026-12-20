@@ -1814,6 +1814,44 @@ it.effect.each(["completed", "stalled"] as const)(
     }),
 );
 
+it.effect("trims only the oldest idle exclusive session before the normal timeout", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const ids = yield* Effect.forEach(["a", "b", "c"], (name) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(`idle-budget-${name}`);
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          yield* eventSink.write({
+            events: [
+              yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+            ],
+          });
+          yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+          return providerSessionId;
+        }),
+      );
+      const live = Effect.forEach(ids, (id) => manager.isLive(id));
+      yield* TestClock.adjust("59 seconds");
+      assert.deepEqual(yield* live, [true, true, true]);
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(yield* live, [false, true, true]);
+      yield* TestClock.adjust("1 minute");
+      assert.deepEqual(yield* live, [false, false, false]);
+    }).pipe(
+      Effect.provide(
+        layerTest({ state, capabilities: ExclusiveCapabilities, canResumeAfterRestart: true }),
+      ),
+    );
+  }),
+);
+
 it.effect.each(["completed", "interrupted"] as const)(
   "ProviderSessionManagerV2 keeps a session while its baseline waits, then releases it (%s)",
   (outcome) =>

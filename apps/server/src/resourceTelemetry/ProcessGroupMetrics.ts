@@ -24,6 +24,18 @@ const processCount = Metric.gauge("t3_process_group_count", {
   description: "Processes in each group.",
   attributes: { unit: "{process}" },
 });
+const layerMemory = Metric.gauge("t3_process_layer_resident_bytes", {
+  description: "Resident bytes by process role, independent of the provider subtree totals.",
+  attributes: { unit: "By" },
+});
+const layerCpu = Metric.gauge("t3_process_layer_cpu_percent", {
+  description: "CPU by process role; 100 is one full core.",
+  attributes: { unit: "%" },
+});
+const layerCount = Metric.gauge("t3_process_layer_count", {
+  description: "Processes by role.",
+  attributes: { unit: "{process}" },
+});
 
 const OTHER_GROUPS: ReadonlyArray<readonly [RegExp, string]> = [
   [/chrom/, "browser"],
@@ -42,33 +54,51 @@ export interface ProcessGroupTotals {
 
 function groupProcesses(
   processes: ReadonlyArray<ResourceTelemetryProcess>,
+  roles: Map<string, ProcessGroupTotals>,
 ): ReadonlyMap<string, ProcessGroupTotals> {
   const byPid = new Map(processes.map((process) => [process.identity.pid, process]));
   const serverPid = processes.find((process) => process.category === "server")?.identity.pid;
   // Each direct child of the server names the group of its whole subtree.
-  const groupOf = (process: ResourceTelemetryProcess): string => {
-    if (process.category === "server") return "server";
-    if (process.category === "resource-monitor") return "resource-monitor";
-    if (process.category.startsWith("electron-")) return "electron";
+  const groupOf = (process: ResourceTelemetryProcess): [string, string] => {
+    if (process.category === "server") return ["server", "server"];
+    if (process.category === "resource-monitor") return ["resource-monitor", "resource-monitor"];
+    if (process.category.startsWith("electron-")) return ["electron", process.category];
     let current = process;
+    let mcp = false;
     // Bounded by the table size, in case a reused PID makes the parent chain loop.
     for (let step = 0; step < processes.length; step++) {
-      if (current.ppid === serverPid) return childGroup(current.name, current.command);
+      if (/(?:^|[-_.])mcp(?:[-_.]|$)/i.test(current.name)) mcp = true;
+      if (current.ppid === serverPid) {
+        const group = childGroup(current.name, current.command);
+        if (mcp) return [group, "mcp"];
+        if (providerProcessGroup(current.name, current.command)) {
+          return [group, current === process ? "provider" : "provider-child"];
+        }
+        return [group, group];
+      }
       const parent = byPid.get(current.ppid);
-      if (parent === undefined) break;
+      if (parent === undefined || parent.identity.startTimeMs > current.identity.startTimeMs) break;
       current = parent;
     }
-    return "other";
+    return ["other", "other"];
   };
   const totals = new Map<string, ProcessGroupTotals>();
-  for (const process of processes) {
-    const group = groupOf(process);
-    const total = totals.get(group) ?? { residentBytes: 0, cpuPercent: 0, count: 0 };
-    totals.set(group, {
+  const add = (
+    target: Map<string, ProcessGroupTotals>,
+    group: string,
+    process: ResourceTelemetryProcess,
+  ) => {
+    const total = target.get(group) ?? { residentBytes: 0, cpuPercent: 0, count: 0 };
+    target.set(group, {
       residentBytes: total.residentBytes + process.residentBytes,
       cpuPercent: total.cpuPercent + process.cpuPercent,
       count: total.count + 1,
     });
+  };
+  for (const process of processes) {
+    const [group, role] = groupOf(process);
+    add(totals, group, process);
+    add(roles, role, process);
   }
   return totals;
 }
@@ -85,8 +115,21 @@ export const layer = Layer.effectDiscard(
     const telemetry = yield* ResourceTelemetry.ResourceTelemetry;
     // A group that empties reads zero rather than holding its last value.
     const seen = new Set<string>();
+    const seenRoles = new Set<string>();
     const sample = Effect.fn("ProcessGroupMetrics.sample")(function* () {
-      const totals = groupProcesses((yield* telemetry.refresh).processes);
+      const roles = new Map<string, ProcessGroupTotals>();
+      const totals = groupProcesses((yield* telemetry.refresh).processes, roles);
+      for (const role of roles.keys()) seenRoles.add(role);
+      for (const role of seenRoles) {
+        const total = roles.get(role);
+        const attributes = metricAttributes({ role });
+        yield* Metric.update(
+          Metric.withAttributes(layerMemory, attributes),
+          total?.residentBytes ?? 0,
+        );
+        yield* Metric.update(Metric.withAttributes(layerCpu, attributes), total?.cpuPercent ?? 0);
+        yield* Metric.update(Metric.withAttributes(layerCount, attributes), total?.count ?? 0);
+      }
       for (const group of totals.keys()) seen.add(group);
       for (const group of seen) {
         const total = totals.get(group) ?? { residentBytes: 0, cpuPercent: 0, count: 0 };
